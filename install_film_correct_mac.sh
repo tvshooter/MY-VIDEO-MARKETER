@@ -138,8 +138,11 @@ def find_picture_area(sample_arrays):
     are pure black (0), while even very dark picture has grain above 1, and
     using several frames from across the reel makes this more certain.
     Returns (top, bottom, left, right) as slice bounds.
+    All sample_arrays must be the same size.
     """
-    brightest = np.max([a.max(axis=2) for a in sample_arrays], axis=0)
+    brightest = sample_arrays[0].max(axis=2)
+    for a in sample_arrays[1:]:
+        brightest = np.maximum(brightest, a.max(axis=2))
     h, w = brightest.shape
     cols = np.where(brightest.max(axis=0) > BAR_THRESHOLD)[0]
     rows = np.where(brightest.max(axis=1) > BAR_THRESHOLD)[0]
@@ -158,29 +161,47 @@ def gray_world_correction(frame_files, job_folder, max_color, log):
         [int(round(i * (total - 1) / (sample_count - 1))) for i in range(sample_count)]
         if sample_count > 1 else [total // 2]
     )
-    samples = [
-        np.array(Image.open(os.path.join(job_folder, frame_files[i])).convert('RGB'),
-                 dtype=np.float32)
-        for i in indices
-    ]
+    # Read the sample frames one at a time, reporting each, and skip any
+    # frame that cannot be read instead of stopping the whole job.
+    samples = []
+    for n, i in enumerate(indices, start=1):
+        fname = frame_files[i]
+        log(f"    Reading sample {n}/{sample_count}: {fname}")
+        try:
+            with Image.open(os.path.join(job_folder, fname)) as img:
+                samples.append(np.array(img.convert('RGB'), dtype=np.uint8))
+        except Exception as e:
+            log(f"    ⚠  Could not read {fname} ({e}) — skipping it")
+    if not samples:
+        raise RuntimeError("none of the sample frames could be read")
+
+    # Use only frames of the usual size (a stray file of another size in the
+    # reel folder must not throw off the measurements).
+    sizes = [s.shape[:2] for s in samples]
+    usual = max(set(sizes), key=sizes.count)
+    odd = len(samples) - sizes.count(usual)
+    if odd:
+        log(f"    ⚠  {odd} sample frame(s) are not {usual[1]}x{usual[0]} — ignoring them")
+    samples = [s for s in samples if s.shape[:2] == usual]
 
     # Picture area (ignores pillarbox / letterbox bars)
     area = find_picture_area(samples)
     y0, y1, x0, x1 = area
-    h, w = samples[0].shape[:2]
+    h, w = usual
     if (y0, y1, x0, x1) == (0, h, 0, w):
         log(f"    No pillarbox/letterbox found — using the whole frame")
     else:
         log(f"    Picture area   → {x1 - x0}x{y1 - y0}  "
             f"(bars: {x0}px left, {w - x1}px right, {y0}px top, {h - y1}px bottom)")
 
-    means = np.array([s[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0) for s in samples]).mean(axis=0)
+    means = np.array([s[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0, dtype=np.float64)
+                      for s in samples]).mean(axis=0)
     r_mean, g_mean, b_mean = means
     gray = means.mean()
     wanted = np.where(means > 0, gray / np.maximum(means, 1e-6), 1.0)
     scales = np.clip(wanted, 1.0 / max_color, max_color)
 
-    log(f"    Sampled {sample_count} frames")
+    log(f"    Sampled {len(samples)} frames")
     log(f"    Channel means  → R:{r_mean:.1f}  G:{g_mean:.1f}  B:{b_mean:.1f}")
     log(f"    Scale factors  → R:{scales[0]:.3f}  G:{scales[1]:.3f}  B:{scales[2]:.3f}")
     if not np.allclose(scales, wanted):
@@ -236,9 +257,11 @@ def process_frame(input_path, output_path, scales, area, gamma, clip, max_boost)
     Correct one frame. Returns True if the frame was dark enough that the
     max-boost limit held it noticeably below what it would otherwise get.
     """
-    img = Image.open(input_path).convert('RGB')
-    arr = np.array(img, dtype=np.float32)
+    with Image.open(input_path) as img:
+        arr = np.array(img.convert('RGB'), dtype=np.float32)
     y0, y1, x0, x1 = area
+    if y1 > arr.shape[0] or x1 > arr.shape[1]:
+        y0, y1, x0, x1 = 0, arr.shape[0], 0, arr.shape[1]   # odd-sized frame
     pic = arr[y0:y1, x0:x1]
 
     # How much lift does this frame need? (99.9 % brightest picture level)
@@ -595,8 +618,21 @@ class App(tk.Tk):
 
     # ── Pipeline (runs in background thread) ─────────────────────────────────
 
-    def _run_pipeline(self, watch, temp, output, fps, gamma, clip,
-                      max_boost, max_color, prores_profile):
+    def _run_pipeline(self, *args):
+        """Run the job; if anything goes wrong, say so instead of freezing."""
+        try:
+            self._run_pipeline_steps(*args)
+        except Exception as e:
+            import traceback
+            details = traceback.format_exc()
+            print(details, file=sys.stderr, flush=True)
+            self._log(f"\n✗ The run stopped because of an error:\n    {e}")
+            self._log("\n  Technical details (send these if you need help):")
+            self._log(details)
+            self.after(0, lambda: self._on_done(False))
+
+    def _run_pipeline_steps(self, watch, temp, output, fps, gamma, clip,
+                            max_boost, max_color, prores_profile):
         log = self._log
 
         log("=" * 54)
