@@ -37,6 +37,7 @@ import sys
 import shutil
 import subprocess
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import numpy as np
@@ -89,6 +90,26 @@ def get_tif_frames(job_folder):
     return frames
 
 
+class FrameReadError(Exception):
+    """A frame file could not be opened: damaged, only partly written,
+    or the network drive did not deliver it."""
+
+
+def read_frame(path, dtype=np.float32, attempts=3):
+    """Open a frame as an RGB array, trying again briefly if it fails
+    (network drives sometimes hiccup)."""
+    for n in range(attempts):
+        try:
+            with Image.open(path) as img:
+                return np.array(img.convert('RGB'), dtype=dtype)
+        except Exception as e:
+            problem = e
+            if n < attempts - 1:
+                time.sleep(1)
+    reason = str(problem).replace(f"'{path}'", "").replace(path, "").strip() or "unreadable"
+    raise FrameReadError(reason)
+
+
 def find_picture_area(sample_arrays):
     """
     Find the picture inside pillarbox / letterbox bars.
@@ -129,9 +150,8 @@ def gray_world_correction(frame_files, job_folder, max_color, log):
         fname = frame_files[i]
         log(f"    Reading sample {n}/{sample_count}: {fname}")
         try:
-            with Image.open(os.path.join(job_folder, fname)) as img:
-                samples.append(np.array(img.convert('RGB'), dtype=np.uint8))
-        except Exception as e:
+            samples.append(read_frame(os.path.join(job_folder, fname), dtype=np.uint8))
+        except FrameReadError as e:
             log(f"    ⚠  Could not read {fname} ({e}) — skipping it")
     if not samples:
         raise RuntimeError("none of the sample frames could be read")
@@ -168,7 +188,7 @@ def gray_world_correction(frame_files, job_folder, max_color, log):
     if not np.allclose(scales, wanted):
         log(f"    (gray world wanted R:{wanted[0]:.2f} G:{wanted[1]:.2f} B:{wanted[2]:.2f} "
             f"— limited to {max_color}x)")
-    return scales.astype(np.float32), area
+    return scales.astype(np.float32), area, usual
 
 
 def apply_gamma(arr, gamma):
@@ -218,8 +238,7 @@ def process_frame(input_path, output_path, scales, area, gamma, clip, max_boost)
     Correct one frame. Returns True if the frame was dark enough that the
     max-boost limit held it noticeably below what it would otherwise get.
     """
-    with Image.open(input_path) as img:
-        arr = np.array(img.convert('RGB'), dtype=np.float32)
+    arr = read_frame(input_path)          # raises FrameReadError if damaged
     y0, y1, x0, x1 = area
     if y1 > arr.shape[0] or x1 > arr.shape[1]:
         y0, y1, x0, x1 = 0, arr.shape[0], 0, arr.shape[1]   # odd-sized frame
@@ -648,12 +667,16 @@ class App(tk.Tk):
 
             # Step 1: Color analysis
             log(f"\n  Step 1: Gray world color balance")
-            scales, area = gray_world_correction(frame_files, job_folder, max_color, log)
+            scales, area, frame_size = gray_world_correction(
+                frame_files, job_folder, max_color, log)
 
             # Steps 2 & 3: Process frames
             log(f"\n  Step 2 & 3: Gamma lift + Auto levels → processing frames...")
             total_frames = len(frame_files)
             dark_frames = 0
+            bad_frames = []          # frames that could not be read
+            bad_in_a_row = 0
+            last_good_output = None
 
             for i, fname in enumerate(frame_files):
                 if self._stop_flag.is_set():
@@ -663,9 +686,31 @@ class App(tk.Tk):
 
                 input_path  = os.path.join(job_folder, fname)
                 output_path = os.path.join(corrected_folder, f"frame_{i+1:05d}.tif")
-                if process_frame(input_path, output_path, scales, area,
-                                 gamma, clip, max_boost):
-                    dark_frames += 1
+                try:
+                    if process_frame(input_path, output_path, scales, area,
+                                     gamma, clip, max_boost):
+                        dark_frames += 1
+                    last_good_output = output_path
+                    bad_in_a_row = 0
+                except FrameReadError as e:
+                    # Keep the timing intact: put the previous frame in the gap
+                    # (or a black frame if nothing has been done yet).
+                    bad_frames.append(fname)
+                    bad_in_a_row += 1
+                    if bad_in_a_row >= 10:
+                        raise RuntimeError(
+                            f"{bad_in_a_row} frames in a row could not be read "
+                            f"(last one: {fname}). The drive may have disconnected, "
+                            f"or this reel may still be copying.")
+                    if last_good_output:
+                        shutil.copyfile(last_good_output, output_path)
+                        filler = "the frame before it"
+                    else:
+                        h, w = frame_size
+                        Image.new('RGB', (w, h)).save(output_path, format='TIFF')
+                        filler = "a black frame"
+                    log(f"    ⚠  {fname} is damaged and could not be read ({e}) "
+                        f"— replaced with {filler}")
 
                 # Update progress bar
                 overall_pct = (
@@ -681,6 +726,13 @@ class App(tk.Tk):
             if dark_frames:
                 log(f"    {dark_frames} very dark frame(s) were held to the "
                     f"{max_boost}x max boost")
+            if bad_frames:
+                log(f"    ⚠  {len(bad_frames)} damaged frame(s) were replaced with the "
+                    f"frame before them. Re-export these from the scanner if you can:")
+                for name in bad_frames[:30]:
+                    log(f"         {name}")
+                if len(bad_frames) > 30:
+                    log(f"         … and {len(bad_frames) - 30} more")
 
             # Step 4: Assemble .mov
             log(f"\n  Step 4: Assembling ProRes .mov")
